@@ -2909,6 +2909,11 @@ function requireUtil$5 () {
 	  enumerable: true
 	};
 
+	const kNonEnumerableProperty = {
+	  __proto__: null,
+	  enumerable: false
+	};
+
 	const normalizedMethodRecordsBase = {
 	  delete: 'DELETE',
 	  DELETE: 'DELETE',
@@ -2938,6 +2943,7 @@ function requireUtil$5 () {
 
 	util$5 = {
 	  kEnumerableProperty,
+	  kNonEnumerableProperty,
 	  isDisturbed,
 	  isBlobLike,
 	  parseOrigin,
@@ -7155,19 +7161,12 @@ function requireFormdata () {
 	  }
 
 	  [nodeUtil.inspect.custom] (depth, options) {
-	    const state = this.#state.reduce((a, b) => {
-	      if (a[b.name]) {
-	        if (Array.isArray(a[b.name])) {
-	          a[b.name].push(b.value);
-	        } else {
-	          a[b.name] = [a[b.name], b.value];
-	        }
-	      } else {
-	        a[b.name] = b.value;
-	      }
-
-	      return a
-	    }, { __proto__: null });
+	    const state = Object.groupBy(this.#state, ({ name }) => name);
+	    for (const [name, entries] of Object.entries(state)) {
+	      state[name] = entries.length === 1
+	        ? entries[0].value
+	        : entries.map(({ value }) => value);
+	    }
 
 	    options.depth ??= depth;
 	    options.colors ??= true;
@@ -14293,6 +14292,11 @@ function requireClientH1 () {
 
 	  this[kError] = err;
 
+	  // Some sockets (e.g. TLSSocket on ERR_SSL_* record/alert errors) emit 'error'
+	  // without destroying themselves. Destroy without an error argument so 'close'
+	  // runs without emitting a duplicate 'error' event.
+	  util.destroy(this);
+
 	  this[kClient][kOnError](err);
 	}
 
@@ -15255,6 +15259,7 @@ function requireClientH2 () {
 	    HTTP2_HEADER_EXPECT,
 	    HTTP2_HEADER_STATUS,
 	    HTTP2_HEADER_PROTOCOL,
+	    NGHTTP2_CANCEL,
 	    NGHTTP2_NO_ERROR,
 	    NGHTTP2_PROTOCOL_ERROR,
 	    NGHTTP2_REFUSED_STREAM
@@ -15466,7 +15471,9 @@ function requireClientH2 () {
 	    // refH2Session/unrefH2Session.
 	    refed: true,
 	    ping: {
-	      interval: client[kHTTP2Options].pingInterval === 0 ? null : setInterval(onHttp2SendPing, client[kHTTP2Options].pingInterval, session).unref()
+	      interval: client[kHTTP2Options].pingInterval === 0 ? null : setInterval(onHttp2SendPing, client[kHTTP2Options].pingInterval, session).unref(),
+	      // Set while a periodic PING waits for its ack.
+	      pending: false
 	    }
 	  };
 	  session[kReceivedGoAway] = false;
@@ -15476,6 +15483,17 @@ function requireClientH2 () {
 	  session[kEnableConnectProtocol] = false;
 	  // States whether or not we have received the remote settings from the server
 	  session[kRemoteSettings] = false;
+
+	  // Until the server's SETTINGS frame arrives we do not know its
+	  // SETTINGS_MAX_CONCURRENT_STREAMS. RFC 9113 section 3.4 lets a client send
+	  // requests right after the connection preface, and section 6.5.2 recommends
+	  // servers allow at least 100 concurrent streams, so dispatch optimistically
+	  // up to that many (capped by the client's own limit) instead of serializing
+	  // every request behind the first response. A server advertising a lower
+	  // limit refuses the extra streams with REFUSED_STREAM, which section 8.7
+	  // permits retrying. onHttp2RemoteSettings replaces this with the confirmed
+	  // limit once SETTINGS arrive.
+	  client[kMaxConcurrentStreams] = Math.min(client[kHTTP2Options].maxConcurrentStreams, 100);
 
 	  // Apply connection-level flow control once connected (if supported).
 	  if (http2ConnectionWindowSize) {
@@ -15540,8 +15558,15 @@ function requireClientH2 () {
 	     * @returns {boolean}
 	    */
 	    busy (request) {
-	      if (session[kRemoteSettings] === false && client[kRunning] > 0) {
-	        return true
+	      // Before SETTINGS, the client takes one request at a time from a Pool,
+	      // and only dispatches alongside a running request when a REFUSED_STREAM
+	      // from a lower peer limit can still be retried.
+	      if (session[kRemoteSettings] === false) {
+	        if (request == null) {
+	          if (client[kSize] > 0) return true
+	        } else if (client[kRunning] > 0 && (request[kRefusedStreamRetry] || !canReplayRequest(request))) {
+	          return true
+	        }
 	      }
 
 	      // Do not open streams on a connection that may be dead.
@@ -15731,6 +15756,10 @@ function requireClientH2 () {
 	    return
 	  }
 
+	  resetUnresponsiveHttp2Session(session);
+	}
+
+	function resetUnresponsiveHttp2Session (session) {
 	  const err = new SocketError('HTTP/2: connection unresponsive', util.getSocketInfo(session[kSocket]));
 	  session[kError] = err;
 	  resetHttp2Session(session, err);
@@ -15796,7 +15825,12 @@ function requireClientH2 () {
 	  // ceiling. The server's SETTINGS_MAX_CONCURRENT_STREAMS can lower it, but
 	  // must not raise it: a default Node.js server advertises 2^32-1.
 	  const localMaxConcurrentStreams = client[kHTTP2Options].maxConcurrentStreams;
-	  const remoteMaxConcurrentStreams = settings.maxConcurrentStreams ?? client[kMaxConcurrentStreams] ?? localMaxConcurrentStreams;
+	  // Before the first SETTINGS, client[kMaxConcurrentStreams] holds the
+	  // optimistic pre-SETTINGS ceiling (see connectH2), not a server-confirmed
+	  // value, so only fall back to a previously confirmed value once SETTINGS
+	  // have been received.
+	  const remoteMaxConcurrentStreams = settings.maxConcurrentStreams ??
+	    (this[kRemoteSettings] ? client[kMaxConcurrentStreams] : localMaxConcurrentStreams);
 	  client[kMaxConcurrentStreams] = Math.min(remoteMaxConcurrentStreams, localMaxConcurrentStreams);
 	  /**
 	   * From RFC-8441
@@ -15824,16 +15858,27 @@ function requireClientH2 () {
 	    return
 	  }
 
-	  // If no ping sent, do nothing
+	  // An unacked PING never calls back, so a connection that silently died
+	  // (dropped by a NAT or load balancer, a hung peer) would be kept forever when
+	  // no stream times out on it, e.g. when every request is aborted first.
+	  if (state.ping.pending) {
+	    resetUnresponsiveHttp2Session(session);
+	    return
+	  }
+
+	  state.ping.pending = true;
 	  session.ping(onPing.bind(session));
 
 	  function onPing (err, duration) {
+	    state.ping.pending = false;
+
 	    const client = this[kClient];
 	    const socket = this[kSocket];
 
 	    if (err != null) {
 	      const error = new InformationalError(`HTTP/2: "PING" errored - type ${err.message}`);
-	      socket[kError] = error;
+	      // Keep the reason the session was torn down if that is what cancelled the PING.
+	      socket[kError] ??= error;
 	      client[kOnError](error);
 	    } else {
 	      client.emit('ping', duration);
@@ -16330,9 +16375,12 @@ function requireClientH2 () {
 	    if (state.stream != null) {
 	      clearRequestStream(request);
 
-	      // On Abort, we close the stream to send RST_STREAM frame.
+	      // On Abort, we close the stream to send RST_STREAM frame. Use CANCEL,
+	      // the code for a stream that is no longer needed: with NO_ERROR, Node
+	      // defers the RST_STREAM until a still-queued request body finishes,
+	      // and the synchronous destroy below means that never happens.
 	      const stream = state.stream;
-	      stream.close();
+	      stream.close(NGHTTP2_CANCEL);
 
 	      // close() alone leaves cleanup waiting on the 'close' event; on a busy,
 	      // long-lived multiplexed session that event can fail to fire, leaving the
@@ -17745,8 +17793,37 @@ function requireClient () {
 
 	  client[kConnecting] = true;
 
+	  // The name this attempt verifies the server's certificate for. While it
+	  // connects, its requests can be aborted and _resume() can switch
+	  // client[kServerName] to the name of the next queued request.
+	  const servername = client[kServerName];
+
 	  let calledBack = false;
 	  let cancelled = false;
+
+	  // Ends this attempt without a 'connectionError': no request failed, and a
+	  // Pool would retire this client.
+	  const abandon = (socket, err) => {
+	    client[kConnecting] = false;
+
+	    if (channels.connectError.hasSubscribers) {
+	      channels.connectError.publish({
+	        connectParams: {
+	          host,
+	          hostname,
+	          protocol,
+	          port,
+	          version: client[kHTTPContext]?.version,
+	          servername,
+	          localAddress: client[kLocalAddress]
+	        },
+	        connector: client[kConnector],
+	        error: err
+	      });
+	    }
+
+	    util.destroy(socket.on('error', noop), err);
+	  };
 
 	  if (channels.beforeConnect.hasSubscribers) {
 	    channels.beforeConnect.publish({
@@ -17756,7 +17833,7 @@ function requireClient () {
 	        protocol,
 	        port,
 	        version: client[kHTTPContext]?.version,
-	        servername: client[kServerName],
+	        servername,
 	        localAddress: client[kLocalAddress]
 	      },
 	      connector: client[kConnector]
@@ -17769,7 +17846,7 @@ function requireClient () {
 	      hostname,
 	      protocol,
 	      port,
-	      servername: client[kServerName],
+	      servername,
 	      localAddress: client[kLocalAddress]
 	    }, (err, socket) => {
 	      calledBack = true;
@@ -17784,7 +17861,7 @@ function requireClient () {
 	      client[kCancelConnect] = null;
 
 	      if (err) {
-	        handleConnectError(client, err, { host, hostname, protocol, port });
+	        handleConnectError(client, err, { host, hostname, protocol, port, servername });
 	        client[kResume]();
 	        return
 	      }
@@ -17797,13 +17874,21 @@ function requireClient () {
 
 	      assert(socket);
 
+	      if (client[kServerName] !== servername) {
+	        // The server proved its identity for another name than the one the
+	        // queued requests are for: never send them on this connection.
+	        abandon(socket, new InformationalError('servername changed'));
+	        client[kResume]();
+	        return
+	      }
+
 	      try {
 	        client[kHTTPContext] = socket.alpnProtocol === 'h2'
 	          ? connectH2(client, socket)
 	          : connectH1(client, socket);
 	      } catch (err) {
 	        socket.destroy().on('error', noop);
-	        handleConnectError(client, err, { host, hostname, protocol, port });
+	        handleConnectError(client, err, { host, hostname, protocol, port, servername });
 	        client[kResume]();
 	        return
 	      }
@@ -17823,7 +17908,7 @@ function requireClient () {
 	            protocol,
 	            port,
 	            version: client[kHTTPContext]?.version,
-	            servername: client[kServerName],
+	            servername,
 	            localAddress: client[kLocalAddress]
 	          },
 	          connector: client[kConnector],
@@ -17841,35 +17926,16 @@ function requireClient () {
 	      client[kCancelConnect] = (err) => {
 	        cancelled = true;
 	        client[kCancelConnect] = null;
-	        client[kConnecting] = false;
-
-	        // Not a 'connectionError': that would make a Pool retire this client.
-	        if (channels.connectError.hasSubscribers) {
-	          channels.connectError.publish({
-	            connectParams: {
-	              host,
-	              hostname,
-	              protocol,
-	              port,
-	              version: client[kHTTPContext]?.version,
-	              servername: client[kServerName],
-	              localAddress: client[kLocalAddress]
-	            },
-	            connector: client[kConnector],
-	            error: err
-	          });
-	        }
-
-	        util.destroy(connecting.on('error', noop), err);
+	        abandon(connecting, err);
 	      };
 	    }
 	  } catch (err) {
-	    handleConnectError(client, err, { host, hostname, protocol, port });
+	    handleConnectError(client, err, { host, hostname, protocol, port, servername });
 	    client[kResume]();
 	  }
 	}
 
-	function handleConnectError (client, err, { host, hostname, protocol, port }) {
+	function handleConnectError (client, err, { host, hostname, protocol, port, servername }) {
 	  if (client.destroyed) {
 	    return
 	  }
@@ -17884,7 +17950,7 @@ function requireClient () {
 	        protocol,
 	        port,
 	        version: client[kHTTPContext]?.version,
-	        servername: client[kServerName],
+	        servername,
 	        localAddress: client[kLocalAddress]
 	      },
 	      connector: client[kConnector],
@@ -17900,7 +17966,8 @@ function requireClient () {
 	      util.errorRequest(client, running[i], err);
 	    }
 
-	    while (client[kPending] > 0 && client[kQueue][client[kPendingIdx]].servername === client[kServerName]) {
+	    // Only the requests for the name the certificate failed for.
+	    while (client[kPending] > 0 && client[kQueue][client[kPendingIdx]].servername === servername) {
 	      const request = client[kQueue].splice(client[kPendingIdx], 1)[0];
 	      util.errorRequest(client, request, err);
 	    }
@@ -17991,6 +18058,9 @@ function requireClient () {
 	        client[kHTTPContext] = null;
 	        resume(client);
 	      });
+	      // A pending attempt verifies the server for the previous name, and its
+	      // connection is discarded once it connects: do not wait for it.
+	      client[kCancelConnect]?.(new InformationalError('servername changed'));
 	    }
 
 	    if (client[kConnecting]) {
@@ -19332,7 +19402,7 @@ function requireAgent () {
 	        ? { ...this[kOptions], allowH2: false }
 	        : this[kOptions]);
 
-	      const closeClientIfUnused = () => {
+	      const closeClientIfUnused = (deferred = false) => {
 	        if (this[kClients].get(key) !== dispatcher) {
 	          return
 	        }
@@ -19342,7 +19412,16 @@ function requireAgent () {
 	        // no connected clients and is not busy, but it still has pending work.
 	        // Closing it here lets the replacement Client finish those requests
 	        // and then destroys that new connection with ClientDestroyedError.
-	        if (dispatcher[kConnected] > 0 || dispatcher[kBusy] || dispatcher[kPending] > 0) {
+	        if (dispatcher[kConnected] > 0 || dispatcher[kBusy]) {
+	          return
+	        }
+
+	        if (dispatcher[kPending] > 0) {
+	          if (!deferred) {
+	            queueMicrotask(() => {
+	              closeClientIfUnused(true);
+	            });
+	          }
 	          return
 	        }
 
@@ -19565,14 +19644,36 @@ function requireSocks5Utils () {
 	const { InvalidArgumentError } = requireErrors();
 
 	/**
+	 * Strip surrounding brackets from an IPv6 literal host (e.g. "[::1]" -> "::1").
+	 * Non-IPv6 inputs are returned unchanged.
+	 * @param {string} address
+	 * @returns {string}
+	 */
+	function stripIPv6Brackets (address) {
+	  if (
+	    address.length >= 2 &&
+	    address.charCodeAt(0) === 91 &&
+	    address.charCodeAt(address.length - 1) === 93
+	  ) {
+	    const unbracketed = address.slice(1, -1);
+	    if (net.isIPv6(unbracketed)) {
+	      return unbracketed
+	    }
+	  }
+	  return address
+	}
+
+	/**
 	 * Parse an address and determine its type
 	 * @param {string} address - The address to parse
 	 * @returns {{type: number, buffer: Buffer}} Address type and buffer
 	 */
 	function parseAddress (address) {
+	  const normalizedAddress = stripIPv6Brackets(address);
+
 	  // Check if it's an IPv4 address
-	  if (net.isIPv4(address)) {
-	    const parts = address.split('.').map(Number);
+	  if (net.isIPv4(normalizedAddress)) {
+	    const parts = normalizedAddress.split('.').map(Number);
 	    return {
 	      type: 0x01, // IPv4
 	      buffer: Buffer.from(parts)
@@ -19580,10 +19681,10 @@ function requireSocks5Utils () {
 	  }
 
 	  // Check if it's an IPv6 address
-	  if (net.isIPv6(address)) {
+	  if (net.isIPv6(normalizedAddress)) {
 	    return {
 	      type: 0x04, // IPv6
-	      buffer: parseIPv6(address)
+	      buffer: parseIPv6(normalizedAddress)
 	    }
 	  }
 
@@ -19606,18 +19707,18 @@ function requireSocks5Utils () {
 	 */
 	function parseIPv6 (address) {
 	  const buffer = Buffer.alloc(16);
-	  let normalizedAddress = address;
+	  let normalizedAddress = stripIPv6Brackets(address);
 
 	  // Expand an embedded IPv4 tail into the last two IPv6 groups.
-	  if (address.includes('.')) {
-	    const lastColonIndex = address.lastIndexOf(':');
-	    const ipv4Part = address.slice(lastColonIndex + 1);
+	  if (normalizedAddress.includes('.')) {
+	    const lastColonIndex = normalizedAddress.lastIndexOf(':');
+	    const ipv4Part = normalizedAddress.slice(lastColonIndex + 1);
 
 	    if (net.isIPv4(ipv4Part)) {
 	      const octets = ipv4Part.split('.').map(Number);
 	      const high = ((octets[0] << 8) | octets[1]).toString(16);
 	      const low = ((octets[2] << 8) | octets[3]).toString(16);
-	      normalizedAddress = `${address.slice(0, lastColonIndex)}:${high}:${low}`;
+	      normalizedAddress = `${normalizedAddress.slice(0, lastColonIndex)}:${high}:${low}`;
 	    }
 	  }
 
@@ -19764,6 +19865,7 @@ function requireSocks5Utils () {
 	}
 
 	socks5Utils = {
+	  stripIPv6Brackets,
 	  parseAddress,
 	  parseIPv6,
 	  buildAddressBuffer,
@@ -20216,10 +20318,11 @@ function requireSocks5ProxyAgent () {
 	const DispatcherBase = requireDispatcherBase();
 	const { ConnectTimeoutError, InvalidArgumentError } = requireErrors();
 	const { Socks5Client, STATES } = requireSocks5Client();
+	const { stripIPv6Brackets } = requireSocks5Utils();
 	const { kBusy, kConnected, kDispatch, kClose, kDestroy } = requireSymbols();
 	const Pool = requirePool();
 	const buildConnector = requireConnect();
-	const { setupConnectTimeout } = requireUtil$5();
+	const { setupConnectTimeout, getServerName } = requireUtil$5();
 	const { debuglog } = require$$3;
 
 	const debug = debuglog('undici:socks5-proxy');
@@ -20304,7 +20407,7 @@ function requireSocks5ProxyAgent () {
 	    this[kConnector] = options.connect || buildConnector({
 	      ...options.proxyTls,
 	      timeout: proxyTlsTimeout,
-	      servername: options.proxyTls?.servername || url.hostname
+	      servername: options.proxyTls?.servername || getServerName(url.hostname) || undefined
 	    });
 
 	    // Pools for the actual HTTP connections (with SOCKS5 tunnel connect function), keyed by origin
@@ -20315,7 +20418,7 @@ function requireSocks5ProxyAgent () {
 	   * Create a SOCKS5 connection to the proxy
 	   */
 	  async createSocks5Connection (targetHost, targetPort) {
-	    const proxyHost = this[kProxyUrl].hostname;
+	    const proxyHost = stripIPv6Brackets(this[kProxyUrl].hostname);
 	    const proxyPort = parseInt(this[kProxyUrl].port) || 1080;
 
 	    debug('creating SOCKS5 connection to', proxyHost, proxyPort);
@@ -20448,7 +20551,7 @@ function requireSocks5ProxyAgent () {
 	          connect: async (connectOpts, callback) => {
 	            try {
 	              const url = new URL(origin);
-	              const targetHost = url.hostname;
+	              const targetHost = stripIPv6Brackets(url.hostname);
 	              const targetPort = parseInt(url.port) || (url.protocol === 'https:' ? 443 : 80);
 
 	              debug('establishing SOCKS5 connection to', targetHost, targetPort);
@@ -20727,8 +20830,10 @@ function requireProxyAgent () {
 	          headers: this[kProxyHeaders],
 	          connect,
 	          factory: agentFactory,
-	          username: opts.username || username,
-	          password: opts.password || password,
+	          // Socks5ProxyAgent decodes the credentials embedded in the URI;
+	          // the URL getters return them still percent-encoded.
+	          username: opts.username,
+	          password: opts.password,
 	          connectTimeout,
 	          proxyTls: opts.proxyTls,
 	          requestTls: opts.requestTls
@@ -21309,7 +21414,8 @@ function requireRetryHandler () {
 	      errorCodes,
 	      retryAfter,
 	      statusCodes,
-	      throwOnError
+	      throwOnError,
+	      resume
 	    } = retryOptions ?? {};
 
 	    this.error = null;
@@ -21318,6 +21424,8 @@ function requireRetryHandler () {
 	    this.opts = { ...dispatchOpts, body: wrapRequestBody(opts.body) };
 	    this.retryOpts = {
 	      throwOnError: throwOnError ?? true,
+	      // Whether a response cut after its headers is resumed with a Range request
+	      resume: resume ?? true,
 	      retry: retryFn ?? RetryHandler[kRetryHandlerDefaultRetry],
 	      retryAfter: retryAfter ?? true,
 	      maxTimeout: maxTimeout ?? 30 * 1000, // 30s,
@@ -21787,7 +21895,7 @@ function requireRetryHandler () {
 
 	    // controller is THIS failed connection (not the proxy): we inspect whether
 	    // the consumer aborted it to decide retry-vs-propagate.
-	    if (controller?.aborted || isDisturbed(this.opts.body) || (this.headersSent && !this.resume)) {
+	    if (controller?.aborted || isDisturbed(this.opts.body) || (this.headersSent && (!this.resume || !this.retryOpts.resume))) {
 	      this.handler.onResponseError?.(this.controllerProxy, err);
 	      return
 	    }
@@ -22877,7 +22985,7 @@ function requireApiRequest () {
 
 	    if (statusCode < 200) {
 	      if (this.onInfo) {
-	        this.onInfo({ statusCode, headers: responseHeaderData });
+	        this.runInAsyncScope(this.onInfo, null, { statusCode, headers: responseHeaderData });
 	      }
 	      return
 	    }
@@ -22934,7 +23042,7 @@ function requireApiRequest () {
 	      return
 	    }
 
-	    if (this.res.push(chunk) === false) {
+	    if (this.runInAsyncScope(() => this.res.push(chunk)) === false) {
 	      controller.pause();
 	    }
 	  }
@@ -23438,7 +23546,7 @@ function requireApiPipeline () {
 	          err = new RequestAbortedError();
 	        }
 
-	        if (abort && err) {
+	        if (abort && (err || !res?.readableEnded)) {
 	          abort();
 	        }
 
@@ -32214,6 +32322,7 @@ function requireDecompress () {
 	 * @typedef {Object} DecompressHandlerOptions
 	 * @property {number[]|Readonly<number[]>} [skipStatusCodes=[204, 304]] - List of status codes to skip decompression for
 	 * @property {boolean} [skipErrorResponses] - Whether to skip decompression for error responses (status codes >= 400)
+	 * @property {boolean} [preserveHeaders=false] - Whether to preserve the original response headers after decompression
 	 * @property {number} [maxSize=0] - Maximum decompressed response size in bytes. 0 disables the limit
 	 */
 
@@ -32226,6 +32335,8 @@ function requireDecompress () {
 	  #skipStatusCodes
 	  /** @type {boolean} */
 	  #skipErrorResponses
+	  /** @type {boolean} */
+	  #preserveHeaders
 	  /** @type {number} */
 	  #maxSize
 	  /** @type {number} */
@@ -32249,7 +32360,7 @@ function requireDecompress () {
 	  /** @type {DecompressController} */
 	  #controller
 
-	  constructor (handler, { skipStatusCodes = defaultSkipStatusCodes, skipErrorResponses = true, maxSize = defaultMaxSize } = {}) {
+	  constructor (handler, { skipStatusCodes = defaultSkipStatusCodes, skipErrorResponses = true, preserveHeaders = false, maxSize = defaultMaxSize } = {}) {
 	    if (!Number.isSafeInteger(maxSize) || maxSize < 0) {
 	      throw new InvalidArgumentError('maxSize must be a non-negative integer')
 	    }
@@ -32257,6 +32368,7 @@ function requireDecompress () {
 	    super(handler);
 	    this.#skipStatusCodes = skipStatusCodes;
 	    this.#skipErrorResponses = skipErrorResponses;
+	    this.#preserveHeaders = preserveHeaders;
 	    this.#maxSize = maxSize;
 	    this.#controller = new DecompressController(
 	      () => this.#onDownstreamPause(),
@@ -32557,10 +32669,13 @@ function requireDecompress () {
 
 	    this.#decompressors = decompressors;
 
-	    // Remove compression headers since we're decompressing
-	    const { 'content-encoding': _, 'content-length': __, ...newHeaders } = headers;
+	    let newHeaders = headers;
+	    if (!this.#preserveHeaders) {
+	      const { 'content-encoding': _, 'content-length': __, ...decodedHeaders } = headers;
+	      newHeaders = decodedHeaders;
+	    }
 
-	    if (this.#controller.rawHeaders) {
+	    if (!this.#preserveHeaders && this.#controller.rawHeaders) {
 	      const rawHeaders = this.#controller.rawHeaders;
 
 	      if (Array.isArray(rawHeaders)) {
@@ -33286,6 +33401,13 @@ function requireDeduplicate () {
 	    return (opts, handler) => {
 	      const requestOrigin = getInterceptorOrigin(opts, interceptorOrigin);
 	      if (!requestOrigin || opts.upgrade || methods.includes(opts.method) === false) {
+	        return dispatch(opts, handler)
+	      }
+
+	      // The request body is not part of the deduplication key, so two
+	      // requests that only differ in their body (e.g. a GET with a search
+	      // query in it) would share one response. Send them independently.
+	      if (opts.body != null) {
 	        return dispatch(opts, handler)
 	      }
 
@@ -36902,7 +37024,7 @@ function requireFetch () {
 
 	    // 2. Let fallbackError be an "AbortError" DOMException.
 	    // 3. Set error to fallbackError if it is not given.
-	    if (!error) {
+	    if (error === undefined) {
 	      error = new DOMException('The operation was aborted.', 'AbortError');
 	    }
 
@@ -39899,10 +40021,12 @@ function requireCache () {
 	      return resultList
 	    } catch (e) { // 5.
 	      // 5.1
-	      this.#relevantRequestResponseList.length = 0;
+	      cache.length = 0;
 
 	      // 5.2
-	      this.#relevantRequestResponseList = backupCache;
+	      for (let i = 0; i < backupCache.length; i++) {
+	        cache.push(backupCache[i]);
+	      }
 
 	      // 5.3
 	      throw e
@@ -43352,7 +43476,7 @@ function requireWebsocket () {
 	} = requireUtil$1();
 	const { establishWebSocketConnection, closeWebSocketConnection, failWebsocketConnection } = requireConnection();
 	const { ByteParser } = requireReceiver();
-	const { kEnumerableProperty } = requireUtil$5();
+	const { kEnumerableProperty, kNonEnumerableProperty } = requireUtil$5();
 	const { getGlobalDispatcher } = requireGlobal();
 	const { ErrorEvent, CloseEvent, createFastMessageEvent } = requireEvents();
 	const { SendQueue } = requireSender();
@@ -43536,12 +43660,14 @@ function requireWebsocket () {
 
 	  // TODO: remove this
 	  [kRef] () {
+	    webidl.brandCheck(this, webidl.is.WebSocket);
 	    this.#refed = true;
 	    this.#handler.socket?.ref?.();
 	  }
 
 	  // TODO: remove this
 	  [kUnref] () {
+	    webidl.brandCheck(this, webidl.is.WebSocket);
 	    this.#refed = false;
 	    this.#handler.socket?.unref?.();
 	  }
@@ -44028,6 +44154,8 @@ function requireWebsocket () {
 	WebSocket.CLOSED = WebSocket.prototype.CLOSED = states.CLOSED;
 
 	Object.defineProperties(WebSocket.prototype, {
+	  [kRef]: kNonEnumerableProperty,
+	  [kUnref]: kNonEnumerableProperty,
 	  CONNECTING: staticPropertyDescriptors,
 	  OPEN: staticPropertyDescriptors,
 	  CLOSING: staticPropertyDescriptors,
@@ -51766,7 +51894,7 @@ function _getGlobal(key, defaultValue) {
 const toolName = 'vals';
 const githubRepository = 'helmfile/vals';
 // renovate: github=helmfile/vals
-const defaultVersion = 'v0.51.1';
+const defaultVersion = 'v0.52.0';
 function binaryName(version, os, arch) {
     version = semverExports.clean(version) || version;
     return `${toolName}_${version}_${os}_${arch}.tar.gz`;
