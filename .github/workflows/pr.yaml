@@ -7,13 +7,9 @@ on:
       - synchronize
       - labeled
       - unlabeled
-  # renovate-custom-hooks.yaml runs the checks on the commit it creates
+  # renovate-custom-hooks.yaml runs the checks on the commit it creates. They then
+  # look up the open pull request of the branch.
   workflow_dispatch:
-    inputs:
-      pull-request:
-        description: 'Number of the pull request to check'
-        required: true
-        type: number
 
 permissions: {}
 
@@ -52,6 +48,7 @@ jobs:
     steps:
       - name: check
         run: |
+          PR_NUMBER="${PR_NUMBER:-$(gh api "repos/$GH_REPO/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" --jq '.[0].number')}"
           labels=$(gh api "repos/$GH_REPO/issues/$PR_NUMBER/labels" --jq '.[].name')
 
           if ! grep -qxF "$REQUIRED_LABELS" <<< "$labels"; then
@@ -62,7 +59,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pull-request }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           REQUIRED_LABELS: |-
             💥 breaking-change
             ✨ enhancement
@@ -78,6 +75,7 @@ jobs:
     steps:
       - name: check
         run: |
+          PR_NUMBER="${PR_NUMBER:-$(gh api "repos/$GH_REPO/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" --jq '.[0].number')}"
           PR_TITLE=$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER" --jq '.title')
           PR_TITLE_PREFIX=$(echo "$PR_TITLE" | cut -d':' -f1)
           if [[ "$PR_TITLE_PREFIX" == "fix"* ]] || [[ "$PR_TITLE_PREFIX" == "feat"* ]] || [[ "$PR_TITLE_PREFIX" == "chore"* ]]; then
@@ -89,4 +87,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pull-request }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}

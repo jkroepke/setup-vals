@@ -125,9 +125,8 @@ jobs:
         if: steps.commit.outputs.committed == 'true'
         run: |
           gh workflow run ci.yml --ref "$HEAD_REF"
-          gh workflow run pr.yaml --ref "$HEAD_REF" -f "pull-request=$PR_NUMBER"
+          gh workflow run pr.yaml --ref "$HEAD_REF"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           HEAD_REF: ${{ github.head_ref }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
