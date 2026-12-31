@@ -4,6 +4,7 @@ on: # rebuild any PRs and main branch changes
   push:
     branches:
       - main
+  workflow_dispatch: # renovate-custom-hooks.yaml starts CI on the commit it creates
 
 permissions: {}
 
@@ -87,35 +88,84 @@ jobs:
           VALIDATE_JSON: false
           VALIDATE_MARKDOWN: false
 
+  # The merge rules can require only this job of the workflow. It is skipped, which
+  # counts as passed, unless one of the others fails or is cancelled.
+  fail:
+    name: fail
+    if: ${{ cancelled() || !success() }}
+    needs:
+      - build
+      - test
+      - super-lint
+    runs-on: ubuntu-slim
+    permissions: {}
+    steps:
+      - name: verify checks passed
+        run: |
+          echo "Some checks have failed!"
+          exit 1
+
+  # Releases the next version if main has unreleased commits that .semrel.yaml maps
+  # to a version bump, then moves the major tag (v1) to it.
   release:
-    if: github.repository_owner == 'jkroepke' && github.ref_name == 'main'
+    if: github.repository_owner == 'jkroepke' && github.ref == 'refs/heads/main'
     name: Release
     runs-on: ubuntu-latest
     needs:
       - build
       - test
       - super-lint
+    concurrency:
+      group: release
+      cancel-in-progress: false
     permissions:
-      contents: write
+      contents: write # push the tags and create the release
     steps:
-      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        id: app-token
-        with:
-          client-id: 1248576
-          private-key: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}
-          permission-contents: 'write'
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          persist-credentials: 'false'
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: package.json
-      - name: Install dependencies
-        run: npm clean-install
-      - name: Release
+          persist-credentials: 'true' # semrel and the major tag step push with git
+
+      # CI runs can finish out of order. An older commit can't see the tag of a
+      # newer one, so only the run on the latest commit creates a release.
+      - name: Check for newer commits
+        id: main
+        run: |
+          latest=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [[ "$latest" == "$GITHUB_SHA" ]]; then
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "main is at $latest, the CI run on that commit creates the release"
+          fi
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Tag the next version
+        if: steps.main.outputs.latest == 'true'
+        uses: SemRels/semrel@b7b407d697afdfe21b323d445c61456d88d0dd88 # v0.32.1
+
+      # Looks at the tag on this commit instead of the semrel output, so that
+      # re-running a job that failed after tagging still finishes the release.
+      - name: Publish the release and move the major tag
+        if: steps.main.outputs.latest == 'true'
+        run: |
+          tag=$(git tag --points-at HEAD --sort=-version:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
+          if [[ -z "$tag" ]]; then
+            echo "Nothing to release"
+            exit 0
+          fi
+
+          if ! gh release view "$tag" > /dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --title "$tag" --generate-notes
+          fi
+
+          major="${tag%%.*}"
+          git tag --force "$major" "$tag^{commit}"
+          git push --force origin "refs/tags/$major"
         env:
-          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: npx semantic-release
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}

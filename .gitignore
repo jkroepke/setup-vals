@@ -99,3 +99,7 @@ __tests__/runner/*
 .idea
 /badges/*
 !/badges/.gitkeep
+
+# semrel plugins and local usage data
+/.semrel/
+/.semrel-analytics.jsonl

@@ -16,24 +16,15 @@ jobs:
     name: Renovate Post Upgrade Hook
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      actions: write # start the checks on the new commit
+      contents: write # create the commit
     if: github.repository_owner == 'jkroepke' && github.actor == 'renovate[bot]' # zizmor: ignore[bot-conditions]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          # The commit goes on top of the branch, not of the merge with main.
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-
-      # Using a GitHub App token, because GitHub Actions doesn't run on commits from github-actions bot
-      # Used App:
-      # https://github.com/organizations/prometheus-community/settings/apps/helm-charts-renovate-helper.
-      # Ref: https://github.com/prometheus-community/helm-charts/issues/5213.
-      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        id: app-token
-        with:
-          client-id: 1248576
-          private-key: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}
-          permission-contents: 'write'
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -44,8 +35,10 @@ jobs:
           npm run all
 
       - name: Commit changes
+        id: commit
         env:
-          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           GITHUB_HEAD_REF: ${{ github.head_ref }}
         #language=bash
         run: |
@@ -57,6 +50,11 @@ jobs:
 
           # Fetch added/modified files in the target directory
           MODIFIED_FILES=$(git diff --diff-filter=ACM --name-only HEAD -- "$TARGET_DIR")
+
+          if [[ -z "$DELETED_FILES" && -z "$MODIFIED_FILES" ]]; then
+            echo "Nothing to commit"
+            exit 0
+          fi
 
           # Create a temporary file for JSON output
           FILE_CHANGES_JSON_FILE=$(mktemp)
@@ -85,7 +83,7 @@ jobs:
           jq -n --arg repo "$GITHUB_REPOSITORY" \
                 --arg branch "$GITHUB_HEAD_REF" \
                 --arg message "post upgrade changes from renovate" \
-                --arg expectedOid "$GITHUB_SHA" \
+                --arg expectedOid "$HEAD_SHA" \
                 --slurpfile fileChanges "$FILE_CHANGES_JSON_FILE" \
                 '{
                   query: "mutation ($input: CreateCommitOnBranchInput!) {
@@ -109,9 +107,26 @@ jobs:
                 }' > "$JSON_PAYLOAD_FILE"
 
           # Call GitHub API
-          curl https://api.github.com/graphql -f \
-            -sSf -H "Authorization: Bearer $GITHUB_TOKEN" \
-            --data "@${JSON_PAYLOAD_FILE}"
+          # GraphQL reports errors with HTTP status 200, so check for the new commit.
+          RESPONSE=$(curl https://api.github.com/graphql -sSf \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            --data "@${JSON_PAYLOAD_FILE}")
+          echo "$RESPONSE"
+          jq -e '.data.createCommitOnBranch.commit.url' <<< "$RESPONSE" > /dev/null
+          echo "committed=true" >> "$GITHUB_OUTPUT"
 
           # Clean up temporary files
           rm "$FILE_CHANGES_JSON_FILE" "$JSON_PAYLOAD_FILE"
+
+      # The pull request runs for a commit created with GITHUB_TOKEN wait for manual
+      # approval, but a workflow_dispatch starts right away. Its results count for the pull request, because
+      # they belong to the same commit.
+      - name: Start the checks on the new commit
+        if: steps.commit.outputs.committed == 'true'
+        run: |
+          gh workflow run ci.yml --ref "$HEAD_REF"
+          gh workflow run pr.yaml --ref "$HEAD_REF"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.head_ref }}
