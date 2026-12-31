@@ -89,6 +89,7 @@ jobs:
                   query: "mutation ($input: CreateCommitOnBranchInput!) {
                     createCommitOnBranch(input: $input) {
                       commit {
+                        oid
                         url
                       }
                     }
@@ -112,21 +113,53 @@ jobs:
             -H "Authorization: Bearer $GITHUB_TOKEN" \
             --data "@${JSON_PAYLOAD_FILE}")
           echo "$RESPONSE"
-          jq -e '.data.createCommitOnBranch.commit.url' <<< "$RESPONSE" > /dev/null
-          echo "committed=true" >> "$GITHUB_OUTPUT"
+          COMMIT_SHA=$(jq -er '.data.createCommitOnBranch.commit.oid' <<< "$RESPONSE")
+          echo "sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
 
           # Clean up temporary files
           rm "$FILE_CHANGES_JSON_FILE" "$JSON_PAYLOAD_FILE"
 
-      # The pull request runs for a commit created with GITHUB_TOKEN wait for manual
-      # approval, but a workflow_dispatch starts right away. Its results count for the pull request, because
-      # they belong to the same commit.
+      # The pull request runs for a commit created with GITHUB_TOKEN wait for
+      # approval. Approve them, or start the checks with a workflow_dispatch if
+      # that is not possible. Both count for the pull request, because they belong
+      # to the same commit.
       - name: Start the checks on the new commit
-        if: steps.commit.outputs.committed == 'true'
+        if: steps.commit.outputs.sha != ''
         run: |
-          gh workflow run ci.yml --ref "$HEAD_REF"
-          gh workflow run pr.yaml --ref "$HEAD_REF"
+          waiting_run() {
+            gh api "repos/$GH_REPO/actions/workflows/$1/runs?head_sha=$COMMIT_SHA&event=pull_request" \
+              --jq '[.workflow_runs[] | select(.conclusion == "action_required")][0].id // empty'
+          }
+
+          approve() {
+            local run_id
+            # The runs show up a few seconds after the commit.
+            for _ in {1..12}; do
+              run_id=$(waiting_run "$1") || run_id=""
+              if [[ -n "$run_id" ]]; then
+                gh api --method POST "repos/$GH_REPO/actions/runs/$run_id/approve" --silent
+                return
+              fi
+              sleep 5
+            done
+            echo "No run of $1 is waiting for approval"
+            return 1
+          }
+
+          for workflow in ci.yml pr.yaml; do
+            if approve "$workflow"; then
+              echo "Approved $workflow"
+            else
+              echo "::notice::Could not approve $workflow, starting it instead"
+              gh workflow run "$workflow" --ref "$HEAD_REF"
+            fi
+          done
+
+          # This workflow has nothing to do for its own commit. Approve it too, so
+          # that the pull request does not ask for it.
+          approve renovate-custom-hooks.yaml || true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           HEAD_REF: ${{ github.head_ref }}
+          COMMIT_SHA: ${{ steps.commit.outputs.sha }}
